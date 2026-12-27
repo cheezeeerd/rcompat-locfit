@@ -10,6 +10,33 @@ fn generic_constant_fit_predicts_constant() {
 }
 
 #[test]
+fn tied_predictors_keep_input_order_during_weighted_reduction() {
+    // The two large terms cancel exactly only if summed before the unit term.
+    let large = 2.0_f64.powi(55);
+    let x = [1.0, 1.0, 0.0, -2.0, 2.0];
+    let y = [large, -large, 1.0, 9.0, 9.0];
+    let config = LocalRegressionConfig {
+        alpha: 0.8,
+        degree: 0,
+        ..LocalRegressionConfig::default()
+    };
+    let fit = LocalFit::fit(&x, &y, None, config).unwrap();
+    // At bandwidth 2, the weights at x = 1 are each (7/8)^3.
+    assert_eq!(fit.predict_one(0.0).unwrap(), 256.0 / 599.0);
+}
+
+#[test]
+fn degree_downgrade_reselects_the_bandwidth() {
+    let config = LocalRegressionConfig {
+        alpha: 0.1,
+        min_points: 1,
+        ..LocalRegressionConfig::default()
+    };
+    let fit = LocalFit::fit(&[2.0, 0.0, 1.0], &[9.0, 3.0, 7.0], None, config).unwrap();
+    assert_eq!(fit.predict_one_with_derivative(0.0).unwrap(), (3.0, 0.0));
+}
+
+#[test]
 fn generic_linear_fit_predicts_line() {
     let x = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
     let y: Vec<_> = x.iter().map(|&x| 2.0 * x + 1.5).collect();

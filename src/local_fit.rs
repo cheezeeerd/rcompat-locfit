@@ -8,7 +8,6 @@ struct Point {
     x: f64,
     y: f64,
     weight: f64,
-    original_index: usize,
 }
 
 /// Fitted one-dimensional local polynomial regression model.
@@ -59,7 +58,6 @@ impl LocalFit {
                     x: x[index],
                     y: y[index],
                     weight,
-                    original_index: index,
                 });
             }
         }
@@ -112,25 +110,9 @@ impl LocalFit {
             ));
         }
 
-        let mut distances: Vec<_> = self
-            .points
-            .iter()
-            .enumerate()
-            .map(|(point_index, point)| Distance {
-                point_index,
-                original_index: point.original_index,
-                distance: (point.x - x0).abs(),
-            })
-            .collect();
-
-        distances.sort_by(|a, b| {
-            a.distance
-                .total_cmp(&b.distance)
-                .then_with(|| a.original_index.cmp(&b.original_index))
-        });
-
+        let mut distances: Vec<_> = self.points.iter().map(|p| (p.x - x0).abs()).collect();
         let max_degree = self.config.degree.min(self.points.len().saturating_sub(1));
-        self.predict_polynomial_with_downgrade(x0, &distances, max_degree)
+        self.predict_polynomial_with_downgrade(x0, &mut distances, max_degree)
     }
 
     /// Predict response values for each query point in `xs`.
@@ -258,7 +240,7 @@ impl LocalFit {
     fn predict_polynomial_with_downgrade(
         &self,
         x0: f64,
-        distances: &[Distance],
+        distances: &mut [f64],
         mut degree: usize,
     ) -> Result<(f64, f64), LocfitError> {
         loop {
@@ -277,7 +259,7 @@ impl LocalFit {
     fn predict_polynomial_for_degree(
         &self,
         x0: f64,
-        distances: &[Distance],
+        distances: &mut [f64],
         degree: usize,
     ) -> Result<(f64, f64), LocfitError> {
         let n = self.points.len();
@@ -287,7 +269,7 @@ impl LocalFit {
         // zero tricube weight and are then handled by singular-fit downgrade.
         let alpha_neighbors = (self.config.alpha * n as f64).floor() as usize;
         let k = alpha_neighbors.clamp(min_neighbors, n);
-        let bandwidth = distances[k - 1].distance;
+        let bandwidth = select_bandwidth(distances, k);
 
         if bandwidth == 0.0 {
             if degree == 0 {
@@ -296,27 +278,24 @@ impl LocalFit {
             return Err(LocfitError::SingularFit);
         }
 
-        let mut z = Vec::new();
-        let mut y = Vec::new();
-        let mut weights = Vec::new();
-
-        let mut active_distances: Vec<_> = distances
-            .iter()
-            .take_while(|distance| distance.distance <= bandwidth)
-            .collect();
-        // R's local reductions follow observation order, including when x
-        // values repeat. Distance order is only used to select the bandwidth.
-        active_distances.sort_by_key(|distance| distance.original_index);
+        let mut z = Vec::with_capacity(k);
+        let mut y = Vec::with_capacity(k);
+        let mut weights = Vec::with_capacity(k);
         let inverse_bandwidth = 1.0 / bandwidth;
 
-        for distance in active_distances {
-            let point = &self.points[distance.point_index];
+        // Only the bandwidth depends on distance order. Scan the original
+        // observations for R's reduction order, including all boundary ties.
+        for point in &self.points {
+            let distance = (point.x - x0).abs();
+            if distance > bandwidth {
+                continue;
+            }
             let scaled_distance = if inverse_bandwidth.is_finite() {
-                distance.distance * inverse_bandwidth
+                distance * inverse_bandwidth
             } else {
                 // Preserve finite ratios for subnormal bandwidths whose
                 // reciprocal overflows.
-                distance.distance / bandwidth
+                distance / bandwidth
             };
             let kernel_weight = kernel::evaluate(self.config.kernel, scaled_distance);
             let combined_weight = point.weight * kernel_weight;
@@ -374,11 +353,9 @@ impl LocalFit {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Distance {
-    point_index: usize,
-    original_index: usize,
-    distance: f64,
+fn select_bandwidth(distances: &mut [f64], neighbors: usize) -> f64 {
+    let (_, cutoff, _) = distances.select_nth_unstable_by(neighbors - 1, f64::total_cmp);
+    *cutoff
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -408,8 +385,7 @@ fn locfit_like_evaluation_xs(
     let neighbors = ((alpha * points.len() as f64).floor() as usize).clamp(1, points.len());
     let bandwidth = |x: f64| {
         let mut distances: Vec<_> = points.iter().map(|point| (point.x - x).abs()).collect();
-        distances.select_nth_unstable_by(neighbors - 1, f64::total_cmp);
-        distances[neighbors - 1]
+        select_bandwidth(&mut distances, neighbors)
     };
     let mut xs = vec![min_x, max_x];
     let mut cells = vec![Cell {
@@ -741,7 +717,6 @@ mod tests {
                 } else {
                     1.0
                 },
-                original_index: index,
             })
             .collect()
     }
