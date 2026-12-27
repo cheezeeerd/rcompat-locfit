@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 — 2026-12-27
+
+- Find the bandwidth of a local fit by selection instead of two sorts, so direct predictions are several times
+  faster. Predictions and slopes are bit-identical to 0.2.0. Thanks to @cheezeeerd (#1).
+
 ## 0.2.0 — 2026-10-29
 
 - Use R 4.6.2 as the sole numerical oracle and remove obsolete reference
