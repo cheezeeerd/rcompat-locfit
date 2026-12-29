@@ -127,8 +127,7 @@ impl LocalFit {
 
         // Only the bandwidth needs sorted coordinates. Fit in the original
         // observation order, including ties, just as predict_one does.
-        let mut sorted: Vec<_> = self.points.iter().map(|point| point.x).collect();
-        sorted.sort_unstable_by(f64::total_cmp);
+        let sorted = sorted_coordinates(&self.points);
         xs.iter()
             .map(|&x| {
                 self.predict_polynomial_with_downgrade(x, |k| sorted_bandwidth(&sorted, x, k))
@@ -371,6 +370,12 @@ fn select_bandwidth(distances: &mut [f64], neighbors: usize) -> f64 {
     *cutoff
 }
 
+fn sorted_coordinates(points: &[Point]) -> Vec<f64> {
+    let mut xs: Vec<_> = points.iter().map(|point| point.x).collect();
+    xs.sort_unstable_by(f64::total_cmp);
+    xs
+}
+
 // The k nearest coordinates are contiguous. Slide the window right while
 // the next point is closer than the left endpoint. Signed gaps also skip
 // a whole run of ties when both points are on the same side of the query.
@@ -414,11 +419,28 @@ fn locfit_like_grid(
         depth: usize,
     }
     let neighbors = ((alpha * points.len() as f64).floor() as usize).clamp(1, points.len());
-    let mut distances = Vec::with_capacity(points.len());
+    // A narrow neighborhood usually needs many grid points. Sorting once
+    // pays off there or when the coordinates are already in order. For a
+    // few wide neighborhoods on shuffled data, keep selecting distances.
+    let use_sorted = neighbors < points.len()
+        && (neighbors <= points.len() / 2
+            || points.is_sorted_by(|a, b| a.x <= b.x)
+            || points.is_sorted_by(|a, b| a.x >= b.x));
+    let mut workspace = if use_sorted {
+        sorted_coordinates(points)
+    } else {
+        Vec::new()
+    };
     let mut bandwidth = |x: f64| {
-        distances.clear();
-        distances.extend(points.iter().map(|point| (point.x - x).abs()));
-        select_bandwidth(&mut distances, neighbors)
+        if neighbors == points.len() {
+            return (x - min_x).abs().max((x - max_x).abs());
+        }
+        if use_sorted {
+            return sorted_bandwidth(&workspace, x, neighbors);
+        }
+        workspace.clear();
+        workspace.extend(points.iter().map(|point| (point.x - x).abs()));
+        select_bandwidth(&mut workspace, neighbors)
     };
     let left_bandwidth = bandwidth(min_x);
     let right_bandwidth = bandwidth(max_x);
@@ -790,12 +812,20 @@ mod tests {
 
     #[test]
     fn grid_keeps_the_local_cutoff_at_each_coordinate() {
-        let points = points(24, true, true);
-        let grid = locfit_like_grid(&points, 0.0, 23.0, 0.5).unwrap();
-        for (x, bandwidth) in grid {
-            let mut distances: Vec<_> = points.iter().map(|p| (p.x - x).abs()).collect();
-            distances.sort_unstable_by(f64::total_cmp);
-            assert_eq!(bandwidth, distances[11]);
+        let ordered = points(24, true, true);
+        let mut reversed = ordered.clone();
+        reversed.reverse();
+        let mut rotated = ordered.clone();
+        rotated.rotate_left(7);
+        for points in [&ordered, &reversed, &rotated] {
+            for (alpha, rank) in [(0.25, 5), (0.5, 11), (0.7, 15), (1.0, 23)] {
+                let grid = locfit_like_grid(points, 0.0, 23.0, alpha).unwrap();
+                for (x, bandwidth) in grid {
+                    let mut distances: Vec<_> = points.iter().map(|p| (p.x - x).abs()).collect();
+                    distances.sort_unstable_by(f64::total_cmp);
+                    assert_eq!(bandwidth, distances[rank]);
+                }
+            }
         }
     }
 
