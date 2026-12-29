@@ -116,7 +116,25 @@ impl LocalFit {
 
     /// Predict response values for each query point in `xs`.
     pub fn predict(&self, xs: &[f64]) -> Result<Vec<f64>, LocfitError> {
-        xs.iter().map(|&x| self.predict_one(x)).collect()
+        // Sorting only pays off over enough queries. Keep the single-point
+        // path for short batches and preserve error order for invalid input.
+        if self.config.prediction_method != PredictionMethod::Direct
+            || xs.len() < 16
+            || xs.iter().any(|x| !x.is_finite())
+        {
+            return xs.iter().map(|&x| self.predict_one(x)).collect();
+        }
+
+        // Only the bandwidth needs sorted coordinates. Fit in the original
+        // observation order, including ties, just as predict_one does.
+        let mut sorted: Vec<_> = self.points.iter().map(|point| point.x).collect();
+        sorted.sort_unstable_by(f64::total_cmp);
+        xs.iter()
+            .map(|&x| {
+                self.predict_polynomial_with_downgrade(x, |k| sorted_bandwidth(&sorted, x, k))
+                    .map(|(value, _)| value)
+            })
+            .collect()
     }
 
     fn predict_one_interpolated(&self, x0: f64) -> Result<f64, LocfitError> {
@@ -352,6 +370,23 @@ impl LocalFit {
 fn select_bandwidth(distances: &mut [f64], neighbors: usize) -> f64 {
     let (_, cutoff, _) = distances.select_nth_unstable_by(neighbors - 1, f64::total_cmp);
     *cutoff
+}
+
+// The k nearest coordinates are contiguous. Slide the window right while
+// the next point is closer than the left endpoint. Signed gaps also skip
+// a whole run of ties when both points are on the same side of the query.
+fn sorted_bandwidth(xs: &[f64], x: f64, k: usize) -> f64 {
+    let mut left = 0;
+    let mut right = xs.len() - k;
+    while left < right {
+        let middle = left + (right - left) / 2;
+        if x - xs[middle] > xs[middle + k] - x {
+            left = middle + 1;
+        } else {
+            right = middle;
+        }
+    }
+    (x - xs[left]).abs().max((x - xs[left + k - 1]).abs())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -697,7 +732,22 @@ fn cubic_hermite(x: f64, left: EvaluationPoint, right: EvaluationPoint) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Point, locfit_like_grid};
+    use super::{Point, locfit_like_grid, sorted_bandwidth};
+
+    #[test]
+    fn window_cutoffs_match_sorted_distances() {
+        let xs = [-f64::MAX, -1.0, -1.0, -1.0, -0.0, 0.0, 1.0, 4.0, f64::MAX];
+        for x in xs
+            .into_iter()
+            .chain([-2.0, -0.5, 0.25, 9.0, f64::from_bits(1)])
+        {
+            let mut distances = xs.map(|u| (u - x).abs());
+            distances.sort_unstable_by(f64::total_cmp);
+            for (rank, distance) in distances.into_iter().enumerate() {
+                assert_eq!(sorted_bandwidth(&xs, x, rank + 1), distance);
+            }
+        }
+    }
 
     fn points(n: usize, varied_weights: bool, repeated_x: bool) -> Vec<Point> {
         (0..n)

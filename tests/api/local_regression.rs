@@ -26,6 +26,30 @@ fn tied_predictors_keep_input_order_during_weighted_reduction() {
 }
 
 #[test]
+fn batch_cutoffs_keep_the_same_fits_as_individual_queries() {
+    let x = [1.0, -3.0, 0.0, 1.0, 2.0, -1.0, 1.0, 5.0];
+    let y = [7.0, 3.0, 0.0, 8.0, 1.0, -4.0, -7.0, 2.0];
+    let queries = x.repeat(4);
+    for alpha in [0.1, 0.5, 1.0] {
+        let config = LocalRegressionConfig {
+            alpha,
+            min_points: 1,
+            ..LocalRegressionConfig::default()
+        };
+        let fit = LocalFit::fit(&x, &y, None, config).unwrap();
+        let expected: Vec<_> = queries
+            .iter()
+            .map(|&q| fit.predict_one(q).unwrap())
+            .collect();
+        assert_eq!(fit.predict(&queries).unwrap(), expected);
+        assert_eq!(
+            fit.predict(&[1.0; 32]).unwrap(),
+            vec![fit.predict_one(1.0).unwrap(); 32]
+        );
+    }
+}
+
+#[test]
 fn degree_downgrade_reselects_the_bandwidth() {
     let config = LocalRegressionConfig {
         alpha: 0.1,
