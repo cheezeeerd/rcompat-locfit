@@ -111,8 +111,7 @@ impl LocalFit {
         }
 
         let mut distances: Vec<_> = self.points.iter().map(|p| (p.x - x0).abs()).collect();
-        let max_degree = self.config.degree.min(self.points.len().saturating_sub(1));
-        self.predict_polynomial_with_downgrade(x0, &mut distances, max_degree)
+        self.predict_polynomial_with_downgrade(x0, |k| select_bandwidth(&mut distances, k))
     }
 
     /// Predict response values for each query point in `xs`.
@@ -182,7 +181,7 @@ impl LocalFit {
             return Ok(None);
         }
 
-        let xs = locfit_like_evaluation_xs(&self.points, min_x, max_x, self.config.alpha)?;
+        let xs = locfit_like_grid(&self.points, min_x, max_x, self.config.alpha)?;
 
         let mut evaluation_points = Vec::with_capacity(xs.len());
         for x in xs {
@@ -240,11 +239,16 @@ impl LocalFit {
     fn predict_polynomial_with_downgrade(
         &self,
         x0: f64,
-        distances: &mut [f64],
-        mut degree: usize,
+        mut bandwidth: impl FnMut(usize) -> f64,
     ) -> Result<(f64, f64), LocfitError> {
+        let n = self.points.len();
+        let mut degree = self.config.degree.min(n.saturating_sub(1));
+        // R locfit uses floor(alpha * n). A degree downgrade may change
+        // the minimum neighbor count, so reselect the cutoff on each retry.
+        let alpha_neighbors = (self.config.alpha * n as f64).floor() as usize;
         loop {
-            match self.predict_polynomial_for_degree(x0, distances, degree) {
+            let k = alpha_neighbors.clamp(self.minimum_neighbors_for_prediction(degree, n), n);
+            match self.predict_polynomial_for_degree(x0, bandwidth(k), k, degree) {
                 Ok(value) => return Ok(value),
                 Err(LocfitError::SingularFit)
                     if self.config.allow_degree_downgrade && degree > 0 =>
@@ -259,18 +263,10 @@ impl LocalFit {
     fn predict_polynomial_for_degree(
         &self,
         x0: f64,
-        distances: &mut [f64],
+        bandwidth: f64,
+        k: usize,
         degree: usize,
     ) -> Result<(f64, f64), LocfitError> {
-        let n = self.points.len();
-        let min_neighbors = self.minimum_neighbors_for_prediction(degree, n);
-        // Black-box locfit probes show nearest-neighbor bandwidths using the
-        // floor of alpha * n; boundary points at exactly the bandwidth carry
-        // zero tricube weight and are then handled by singular-fit downgrade.
-        let alpha_neighbors = (self.config.alpha * n as f64).floor() as usize;
-        let k = alpha_neighbors.clamp(min_neighbors, n);
-        let bandwidth = select_bandwidth(distances, k);
-
         if bandwidth == 0.0 {
             if degree == 0 {
                 return self.zero_distance_weighted_mean(x0);
@@ -368,7 +364,7 @@ struct EvaluationPoint {
 /// R's default rbox precision is 0.8: split a cell whose width exceeds
 /// 0.8 times the smaller bandwidth at its corners. Derive the mesh from the
 /// predictor geometry rather than selecting a template by sample count.
-fn locfit_like_evaluation_xs(
+fn locfit_like_grid(
     points: &[Point],
     min_x: f64,
     max_x: f64,
@@ -701,7 +697,7 @@ fn cubic_hermite(x: f64, left: EvaluationPoint, right: EvaluationPoint) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Point, locfit_like_evaluation_xs};
+    use super::{Point, locfit_like_grid};
 
     fn points(n: usize, varied_weights: bool, repeated_x: bool) -> Vec<Point> {
         (0..n)
@@ -731,7 +727,7 @@ mod tests {
             .iter()
             .map(|point| point.x)
             .fold(f64::NEG_INFINITY, f64::max);
-        locfit_like_evaluation_xs(&points, min_x, max_x, 0.7)
+        locfit_like_grid(&points, min_x, max_x, 0.7)
             .unwrap()
             .into_iter()
             .map(|x| (x - min_x) / (max_x - min_x))
