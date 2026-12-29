@@ -199,15 +199,14 @@ impl LocalFit {
             return Ok(None);
         }
 
-        let xs = locfit_like_grid(&self.points, min_x, max_x, self.config.alpha)?;
-
-        let mut evaluation_points = Vec::with_capacity(xs.len());
-        for x in xs {
-            let (value, slope) = self.predict_direct_with_derivative(x)?;
+        let grid = locfit_like_grid(&self.points, min_x, max_x, self.config.alpha)?;
+        let mut evaluation_points = Vec::with_capacity(grid.len());
+        for (x, bandwidth) in grid {
+            // In Hermite mode even a degree downgrade keeps the grid's
+            // original neighbor count, so the cutoff is already known.
+            let (value, slope) = self.predict_polynomial_with_downgrade(x, |_| bandwidth)?;
             evaluation_points.push(EvaluationPoint { x, value, slope });
         }
-        evaluation_points.sort_by(|a, b| a.x.total_cmp(&b.x));
-        evaluation_points.dedup_by(|a, b| a.x == b.x);
 
         if evaluation_points.len() < 2 {
             Ok(None)
@@ -399,12 +398,13 @@ struct EvaluationPoint {
 /// R's default rbox precision is 0.8: split a cell whose width exceeds
 /// 0.8 times the smaller bandwidth at its corners. Derive the mesh from the
 /// predictor geometry rather than selecting a template by sample count.
+/// The returned (coordinate, bandwidth) pairs are sorted and unique by x.
 fn locfit_like_grid(
     points: &[Point],
     min_x: f64,
     max_x: f64,
     alpha: f64,
-) -> Result<Vec<f64>, LocfitError> {
+) -> Result<Vec<(f64, f64)>, LocfitError> {
     #[derive(Clone, Copy)]
     struct Cell {
         left: f64,
@@ -414,16 +414,20 @@ fn locfit_like_grid(
         depth: usize,
     }
     let neighbors = ((alpha * points.len() as f64).floor() as usize).clamp(1, points.len());
-    let bandwidth = |x: f64| {
-        let mut distances: Vec<_> = points.iter().map(|point| (point.x - x).abs()).collect();
+    let mut distances = Vec::with_capacity(points.len());
+    let mut bandwidth = |x: f64| {
+        distances.clear();
+        distances.extend(points.iter().map(|point| (point.x - x).abs()));
         select_bandwidth(&mut distances, neighbors)
     };
-    let mut xs = vec![min_x, max_x];
+    let left_bandwidth = bandwidth(min_x);
+    let right_bandwidth = bandwidth(max_x);
+    let mut grid = vec![(min_x, left_bandwidth), (max_x, right_bandwidth)];
     let mut cells = vec![Cell {
         left: min_x,
-        left_bandwidth: bandwidth(min_x),
+        left_bandwidth,
         right: max_x,
-        right_bandwidth: bandwidth(max_x),
+        right_bandwidth,
         depth: 0,
     }];
     while let Some(cell) = cells.pop() {
@@ -442,13 +446,13 @@ fn locfit_like_grid(
         if midpoint == cell.left || midpoint == cell.right {
             continue;
         }
-        if !midpoint.is_finite() || cell.depth >= 48 || xs.len() >= 1024 {
+        if !midpoint.is_finite() || cell.depth >= 48 || grid.len() >= 1024 {
             return Err(LocfitError::InvalidInput(
                 "evaluation grid exceeds the finite subdivision limit".into(),
             ));
         }
         let midpoint_bandwidth = bandwidth(midpoint);
-        xs.push(midpoint);
+        grid.push((midpoint, midpoint_bandwidth));
         cells.push(Cell {
             left: midpoint,
             left_bandwidth: midpoint_bandwidth,
@@ -462,9 +466,9 @@ fn locfit_like_grid(
             ..cell
         });
     }
-    xs.sort_by(f64::total_cmp);
-    xs.dedup();
-    Ok(xs)
+    grid.sort_by(|a, b| a.0.total_cmp(&b.0));
+    grid.dedup_by(|a, b| a.0 == b.0);
+    Ok(grid)
 }
 
 fn quadratic_boundary_extrapolation(
@@ -780,8 +784,19 @@ mod tests {
         locfit_like_grid(&points, min_x, max_x, 0.7)
             .unwrap()
             .into_iter()
-            .map(|x| (x - min_x) / (max_x - min_x))
+            .map(|(x, _)| (x - min_x) / (max_x - min_x))
             .collect()
+    }
+
+    #[test]
+    fn grid_keeps_the_local_cutoff_at_each_coordinate() {
+        let points = points(24, true, true);
+        let grid = locfit_like_grid(&points, 0.0, 23.0, 0.5).unwrap();
+        for (x, bandwidth) in grid {
+            let mut distances: Vec<_> = points.iter().map(|p| (p.x - x).abs()).collect();
+            distances.sort_unstable_by(f64::total_cmp);
+            assert_eq!(bandwidth, distances[11]);
+        }
     }
 
     #[test]
