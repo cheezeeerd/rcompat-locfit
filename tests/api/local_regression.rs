@@ -116,3 +116,35 @@ fn generic_quadratic_fit_predicts_quadratic_near_training_range() {
     let fit = LocalFit::fit(&x, &y, None, config).unwrap();
     assert_close(fit.predict_one(0.5).unwrap(), 3.125, 1e-10);
 }
+
+#[test]
+fn ordered_neighborhoods_keep_ties_and_slopes() {
+    let x = [
+        -30.0, -20.0, -2.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 20.0, 30.0,
+    ];
+    let y = [0.0, 0.0, 8.0, 3.0, 2.0, 7.0, 1.0, 1.0, -4.0, 2.0, 0.0, 0.0];
+    // Swapping two distant points forces distance selection without
+    // changing the reduction order in any of the neighborhoods below.
+    let mut unordered = x;
+    unordered.swap(0, 1);
+    for alpha in [0.35, 0.5, 0.7] {
+        let config = LocalRegressionConfig {
+            alpha,
+            ..LocalRegressionConfig::default()
+        };
+        let ordered = LocalFit::fit(&x, &y, None, config.clone()).unwrap();
+        let reference = LocalFit::fit(&unordered, &y, None, config).unwrap();
+        let queries = [-1.0, -0.25, 0.0, 0.4, 1.0];
+        for q in queries {
+            assert_eq!(
+                ordered.predict_one_with_derivative(q).unwrap(),
+                reference.predict_one_with_derivative(q).unwrap()
+            );
+        }
+        let batch = queries.repeat(4);
+        assert_eq!(
+            ordered.predict(&batch).unwrap(),
+            reference.predict(&batch).unwrap()
+        );
+    }
+}

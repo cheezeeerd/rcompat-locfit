@@ -21,6 +21,7 @@ struct Point {
 #[derive(Clone, Debug)]
 pub struct LocalFit {
     points: Vec<Point>,
+    ordered: bool,
     config: LocalRegressionConfig,
     evaluation_points: Option<Vec<EvaluationPoint>>,
     boundary_curvature: Option<f64>,
@@ -51,9 +52,13 @@ impl LocalFit {
         }
 
         let mut points = Vec::with_capacity(x.len());
+        let mut previous = f64::NEG_INFINITY;
+        let mut ordered = true;
         for index in 0..x.len() {
             let weight = weights.map_or(1.0, |w| w[index]);
             if x[index].is_finite() && y[index].is_finite() && weight.is_finite() && weight > 0.0 {
+                ordered &= previous <= x[index];
+                previous = x[index];
                 points.push(Point {
                     x: x[index],
                     y: y[index],
@@ -71,6 +76,7 @@ impl LocalFit {
         }
 
         let mut fit = Self {
+            ordered,
             points,
             config,
             evaluation_points: None,
@@ -110,6 +116,11 @@ impl LocalFit {
             ));
         }
 
+        if self.ordered {
+            return self.predict_polynomial_with_downgrade(x0, |k| {
+                sorted_bandwidth_by(&self.points, x0, k, |point| point.x)
+            });
+        }
         let mut distances: Vec<_> = self.points.iter().map(|p| (p.x - x0).abs()).collect();
         self.predict_polynomial_with_downgrade(x0, |k| select_bandwidth(&mut distances, k))
     }
@@ -119,6 +130,7 @@ impl LocalFit {
         // Sorting only pays off over enough queries. Keep the single-point
         // path for short batches and preserve error order for invalid input.
         if self.config.prediction_method != PredictionMethod::Direct
+            || self.ordered
             || xs.len() < 16
             || xs.iter().any(|x| !x.is_finite())
         {
@@ -297,7 +309,16 @@ impl LocalFit {
 
         // Only the bandwidth depends on distance order. Scan the original
         // observations for R's reduction order, including all boundary ties.
-        for point in &self.points {
+        let points = if self.ordered && k <= self.points.len() / 2 {
+            // Test the signed gaps directly. Forming x0 +/- bandwidth could
+            // drop a tie when a boundary rounds toward the center.
+            let start = self.points.partition_point(|p| x0 - p.x > bandwidth);
+            let end = self.points.partition_point(|p| p.x - x0 <= bandwidth);
+            &self.points[start..end]
+        } else {
+            &self.points[..]
+        };
+        for point in points {
             let distance = (point.x - x0).abs();
             if distance > bandwidth {
                 continue;
@@ -380,17 +401,23 @@ fn sorted_coordinates(points: &[Point]) -> Vec<f64> {
 // the next point is closer than the left endpoint. Signed gaps also skip
 // a whole run of ties when both points are on the same side of the query.
 fn sorted_bandwidth(xs: &[f64], x: f64, k: usize) -> f64 {
+    sorted_bandwidth_by(xs, x, k, |&v| v)
+}
+
+fn sorted_bandwidth_by<T>(xs: &[T], x: f64, k: usize, at: impl Fn(&T) -> f64) -> f64 {
     let mut left = 0;
     let mut right = xs.len() - k;
     while left < right {
         let middle = left + (right - left) / 2;
-        if x - xs[middle] > xs[middle + k] - x {
+        if x - at(&xs[middle]) > at(&xs[middle + k]) - x {
             left = middle + 1;
         } else {
             right = middle;
         }
     }
-    (x - xs[left]).abs().max((x - xs[left + k - 1]).abs())
+    (x - at(&xs[left]))
+        .abs()
+        .max((x - at(&xs[left + k - 1])).abs())
 }
 
 #[derive(Clone, Copy, Debug)]
